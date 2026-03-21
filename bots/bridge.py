@@ -15,7 +15,7 @@ load_dotenv()
 LM_STUDIO_URL = os.environ.get("LM_STUDIO_URL", "")
 LM_STUDIO_MODEL = os.environ.get("LM_STUDIO_MODEL", "taide-lx-7b-chat")
 
-OPTION_RE = re.compile(r"^\s*(\d+)[.\)]\s+(.+)$", re.MULTILINE)
+OPTION_RE = re.compile(r"^\s*[>\*]?\s*(\d+)[.\)]\s+(.+)$", re.MULTILINE)
 
 
 def _analyze_prompt(prompt_text: str) -> str:

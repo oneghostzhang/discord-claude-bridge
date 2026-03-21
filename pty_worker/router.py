@@ -74,6 +74,7 @@ class OutputRouter:
         self._output_buffer = ""
         self._last_chunk_time = 0.0
         self._pending_prompt: list[str] = []
+        self._recent_context: list[str] = []   # 最近 N 行輸出，作為授權提示的上下文
         self._state = "IDLE"
         self._start_time = time.monotonic()
         self._last_any_output: float | None = None  # None = 冷卻期尚未結束
@@ -145,6 +146,7 @@ class OutputRouter:
             _log(f"[PROMPT_END] 偵測到授權提示，共 {len(self._pending_prompt)} 行")
             await self._flush_output()
             await self._dispatch_prompt()
+            self._recent_context.clear()
         elif is_option:
             self._pending_prompt.append(stripped)
             _log(f"[OPTION]  暫存選項行")
@@ -159,9 +161,15 @@ class OutputRouter:
             self._output_buffer += stripped + "\n"
             self._last_chunk_time = asyncio.get_event_loop().time()
             self._last_any_output = time.monotonic()
+            # 保留最近 6 行作為授權提示的上下文
+            self._recent_context.append(stripped)
+            if len(self._recent_context) > 6:
+                self._recent_context.pop(0)
 
     async def _dispatch_prompt(self):
-        prompt_text = "\n".join(self._pending_prompt)
+        context = "\n".join(self._recent_context)
+        options = "\n".join(self._pending_prompt)
+        prompt_text = f"{context}\n\n{options}".strip() if context else options
         self._pending_prompt.clear()
         self._state = "WAITING"
         _log(f"[WAITING] 送出 /prompt，等待用戶授權（最多 300 秒）")
