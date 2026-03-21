@@ -20,3 +20,7 @@ class InputPayload(BaseModel):
 class StatusResponse(BaseModel):
     status: str        # IDLE | WAITING
     claude_alive: bool
+
+
+class AutoApprovePayload(BaseModel):
+    enabled: bool

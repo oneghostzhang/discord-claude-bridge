@@ -16,6 +16,7 @@ class AppState:
     get_screen: "callable | None" = None  # 由 OutputRouter 注入
 
     status: str = "IDLE"          # IDLE | WAITING
+    auto_approve: bool = False    # True = 全部允許模式
     _reply_event: asyncio.Event = field(default_factory=asyncio.Event)
     _reply_value: str = ""
 

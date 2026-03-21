@@ -10,14 +10,17 @@ import os
 import uvicorn
 from dotenv import load_dotenv
 
+load_dotenv()
+
+from logger import get_logger, setup_logging
+setup_logging()
+
 from api.server import create_app
 from api.state import AppState
 from bots.bridge import ClaudeBridgeBot
 from bots.claude_code import ClaudeCodeBot
 from pty_worker.manager import ClaudePtyManager
 from pty_worker.router import OutputRouter
-
-load_dotenv()
 
 DISCORD_TOKEN = os.environ["DISCORD_TOKEN"]
 BRIDGE_TOKEN = os.environ["BRIDGE_TOKEN"]
@@ -26,7 +29,11 @@ API_HOST = os.environ.get("API_HOST", "127.0.0.1")
 API_PORT = int(os.environ.get("API_PORT", "8765"))
 
 
+_log = get_logger("main")
+
+
 async def main():
+    _log.info("Claude Code Bridge 啟動中…")
     pty_manager = ClaudePtyManager()
     code_bot = ClaudeCodeBot(TARGET_USER_ID, API_HOST, API_PORT)
     bridge_bot = ClaudeBridgeBot(TARGET_USER_ID, API_HOST, API_PORT)
@@ -52,7 +59,7 @@ async def main():
         pass
     except* Exception as eg:
         for exc in eg.exceptions:
-            print(f"[main] 錯誤：{exc}")
+            _log.error(f"錯誤：{exc}")
 
 
 if __name__ == "__main__":

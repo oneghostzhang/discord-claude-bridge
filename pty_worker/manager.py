@@ -6,6 +6,9 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+from logger import get_logger
+_log = get_logger("manager")
+
 CLAUDE_CMD = os.environ.get("CLAUDE_CMD", "claude --channels")
 
 
@@ -24,7 +27,7 @@ class ClaudePtyManager:
     def _spawn(self):
         self.pty = winpty.PtyProcess.spawn(CLAUDE_CMD)
         self._loop.run_in_executor(None, self._read_thread)
-        print(f"[PTY] 已啟動：{CLAUDE_CMD}")
+        _log.info(f"PTY 已啟動：{CLAUDE_CMD}")
 
     def _read_thread(self):
         while True:

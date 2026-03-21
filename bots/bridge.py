@@ -1,4 +1,3 @@
-import asyncio
 import re
 
 import httpx
@@ -10,7 +9,70 @@ import os
 
 load_dotenv()
 
+from logger import get_logger
+_log = get_logger("bridge")
+
 OPTION_RE = re.compile(r"^\s*[>\*]?\s*(\d+)[.\)]\s+(.+)$", re.MULTILINE)
+
+# ── 授權提示解析 ───────────────────────────────────────────────
+
+_RISKY_IN_BASH = re.compile(
+    r"\b(rm\b|del\b|rmdir|chmod|chown|sudo|pip\b|npm\b|yarn\b|curl\b|wget\b"
+    r"|python\b|ruby\b|perl\b|node\b|bash\b|(?<!\w)sh\b)\b",
+    re.IGNORECASE,
+)
+_NOISE_LINE = re.compile(
+    r"esc to cancel|tab to amend|ctrl\+[a-z]|do you want",
+    re.IGNORECASE,
+)
+_GENERIC_HEADER = re.compile(
+    r"^(Read file|Write file|Bash command|List .+|project)$",
+    re.IGNORECASE,
+)
+
+
+def _parse_prompt(text: str):
+    """
+    解析授權提示，回傳 (icon, title, color, description)。
+    description 為乾淨的操作說明，去除雜訊與選項行。
+    """
+    lines = [l.strip() for l in text.split("\n") if l.strip()]
+
+    # 過濾：雜訊行、選項行
+    content = [
+        l for l in lines
+        if not _NOISE_LINE.search(l)
+        and not OPTION_RE.match(l)
+        and not re.match(r"^[>*]\s*\d+[\.\)]", l)
+    ]
+
+    # 非上下文行（不以 ⎿ 開頭）= 本次實際請求的操作
+    pending = [l for l in content if not l.startswith("⎿")]
+
+    has_write = any(re.search(r"^(Write|Edit|MultiEdit)\(", l) for l in pending)
+    has_read  = any(re.search(r"^Read\(|^Read file", l) for l in pending)
+    has_bash  = any(l.startswith("Bash(") for l in pending)
+    # 只搜尋 Bash( 括號內的指令內容，避免誤判 "Bash" 前綴本身
+    has_risky = any(_RISKY_IN_BASH.search(l[5:]) for l in pending if l.startswith("Bash("))
+
+    if has_write:
+        icon, title, color = "✏️", "寫入 / 編輯檔案", discord.Color.red()
+    elif has_risky:
+        icon, title, color = "⚠️", "執行敏感指令", discord.Color.red()
+    elif has_bash and has_read:
+        icon, title, color = "🔧", "讀取 + 執行指令", discord.Color.orange()
+    elif has_bash:
+        icon, title, color = "⚡", "執行指令", discord.Color.orange()
+    elif has_read:
+        icon, title, color = "📖", "讀取檔案", discord.Color.blue()
+    else:
+        icon, title, color = "🔧", "操作確認", discord.Color.orange()
+
+    # 組合說明：只保留 pending 行，濾掉通用標頭
+    desc_lines = [l for l in pending if not _GENERIC_HEADER.match(l)]
+    desc = "\n".join(desc_lines[:8])
+
+    return icon, title, color, desc
 
 
 # ── Discord UI 元件 ───────────────────────────────────────────
@@ -35,7 +97,31 @@ class OptionButton(ui.Button):
                     timeout=10.0,
                 )
         except Exception as e:
-            print(f"[Bridge] /reply 失敗：{e}")
+            _log.error(f"/reply 失敗：{e}")
+
+
+class FullAutoButton(ui.Button):
+    """一鍵開啟「全部允許」模式，後續所有提示自動批准。"""
+
+    def __init__(self, api_base: str):
+        super().__init__(
+            label="⚡ 全部允許",
+            style=discord.ButtonStyle.success,
+            custom_id="opt_auto_all",
+        )
+        self.api_base = api_base
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(view=None)
+        try:
+            async with httpx.AsyncClient() as client:
+                await client.post(
+                    f"{self.api_base}/reply",
+                    json={"text": "__auto_all__"},
+                    timeout=10.0,
+                )
+        except Exception as e:
+            _log.error(f"/reply (auto_all) 失敗：{e}")
 
 
 class CancelButton(ui.Button):
@@ -57,16 +143,17 @@ class CancelButton(ui.Button):
                     timeout=10.0,
                 )
         except Exception as e:
-            print(f"[Bridge] /reply 失敗：{e}")
+            _log.error(f"/reply (cancel) 失敗：{e}")
 
 
 class PromptView(ui.View):
-    """確認提示的互動按鈕，每個選項一個按鈕 + 取消按鈕"""
+    """確認提示的互動按鈕：最多 3 個選項 + 全部允許 + 取消（共 5 個）"""
 
     def __init__(self, options: list[tuple[str, str]], api_base: str):
         super().__init__(timeout=300)
-        for num, label in options[:4]:  # Discord 每行最多 5 個，預留取消按鈕
+        for num, label in options[:3]:
             self.add_item(OptionButton(num, label, api_base))
+        self.add_item(FullAutoButton(api_base))
         self.add_item(CancelButton(api_base))
 
 
@@ -76,7 +163,7 @@ class ClaudeBridgeBot(commands.Bot):
     """
     接收 Claude Code 確認提示，以 Discord Embed + 按鈕發送 DM，
     用戶點擊後將結果回傳給 FastAPI。
-    文字回覆方式（@mention 或私訊）同樣支援。
+    支援文字指令：/auto off（關閉全部允許模式）
     """
 
     def __init__(self, target_user_id: int, api_host: str, api_port: int):
@@ -90,7 +177,7 @@ class ClaudeBridgeBot(commands.Bot):
 
     async def on_ready(self):
         self._target_user = await self.fetch_user(self.target_user_id)
-        print(f"✅ Bridge Bot 上線：{self.user}")
+        _log.info(f"Bridge Bot 上線：{self.user}")
         await self.notify("🟢 Claude Code Bridge 已啟動，Claude Code 正在運行中。")
 
     async def on_message(self, message: discord.Message):
@@ -112,6 +199,21 @@ class ClaudeBridgeBot(commands.Bot):
         if not content:
             return
 
+        # 指令：關閉全部允許模式
+        if content.strip().lower() == "/auto off":
+            try:
+                async with httpx.AsyncClient() as client:
+                    await client.post(
+                        f"{self.api_base}/auto_approve",
+                        json={"enabled": False},
+                        timeout=10.0,
+                    )
+                await message.channel.send("✋ 已關閉**全部允許**模式，恢復手動授權。")
+            except Exception as e:
+                _log.error(f"/auto_approve off 失敗：{e}")
+            return
+
+        _log.info(f"收到文字回覆 → {content[:40]}")
         try:
             async with httpx.AsyncClient() as client:
                 await client.post(
@@ -120,17 +222,23 @@ class ClaudeBridgeBot(commands.Bot):
                     timeout=10.0,
                 )
         except Exception as e:
-            print(f"[Bridge] /reply 失敗：{e}")
+            _log.error(f"/reply 失敗：{e}")
 
     async def send_prompt(self, text: str):
         """由 FastAPI /prompt 端點呼叫，發送確認提示給用戶"""
         options = OPTION_RE.findall(text)
+        icon, title, color, desc = _parse_prompt(text)
 
-        embed = discord.Embed(
-            title="⚠️ Claude 需要確認",
-            description=f"```\n{text[:1000]}\n```",
-            color=discord.Color.orange(),
-        )
+        embed = discord.Embed(title=f"{icon} {title}", color=color)
+
+        if desc:
+            embed.description = f"```\n{desc[:900]}\n```"
+
+        if options:
+            opts_text = "\n".join(f"**{num}.** {label}" for num, label in options)
+            embed.add_field(name="選項", value=opts_text, inline=False)
+
+        embed.set_footer(text="唯讀操作會自動批准 · 發送 /auto off 可關閉全部允許")
 
         view = PromptView(options, self.api_base) if options else None
         target = self._reply_channel or self._target_user
@@ -143,7 +251,7 @@ class ClaudeBridgeBot(commands.Bot):
             else:
                 await target.send(embed=embed, content="回覆 `yes`/`no` 或數字：")
         except Exception as e:
-            print(f"[Bridge] send_prompt 失敗：{e}")
+            _log.error(f"send_prompt 失敗：{e}")
 
     async def notify(self, text: str):
         """發送純文字通知（上線提示、逾時通知等）"""
@@ -153,4 +261,4 @@ class ClaudeBridgeBot(commands.Bot):
         try:
             await target.send(text)
         except Exception as e:
-            print(f"[Bridge] notify 失敗：{e}")
+            _log.error(f"notify 失敗：{e}")

@@ -47,8 +47,10 @@ IDLE ──→ WAITING ──→ IDLE
 
 1. Router 偵測到 `Esc to cancel` / `Enter to confirm` 等結束標誌（`PROMPT_END`）
 2. 收集選項行（`> 1. Yes`、`2. No` 等）加上最近 6 行輸出作為上下文
-3. 送出到 FastAPI `/prompt`（長輪詢，等待用戶回覆）
-4. Bridge Bot 以 Discord DM + 按鈕通知用戶
+3. 送出到 FastAPI `/prompt`
+   - **唯讀操作**（Read、grep、find、ls、head 等）→ 自動批准，不打擾用戶
+   - **寫入 / 敏感操作**（Write、Edit、python、rm、git push 等）→ 發送 DM 詢問
+4. Bridge Bot 以 Discord DM + 按鈕通知用戶（僅非自動批准的操作）
 5. 用戶點擊按鈕 → 送回選項編號 → 轉換成方向鍵序列 + Enter 寫入 PTY
    - 選項 1（已預選）：直接送 Enter
    - 選項 2：↓ 一次 + Enter
@@ -164,22 +166,62 @@ python main.py
 
 ### 授權確認提示
 
-當 Claude Code 需要確認操作時，Bridge Bot 會發送 DM：
+Claude Code 每次操作需要確認時，Bridge Bot 會根據操作類型自動處理：
+
+**自動批准（無聲通過）**
+
+| 操作類型 | 範例 |
+|----------|------|
+| 讀取檔案 | `Read(~/project/file.py)` |
+| 搜尋 | `Bash(grep -rn pattern .)` |
+| 列出目錄 | `Bash(ls -la)` |
+| 查看檔案 | `Bash(head -c 2000 file.py)` |
+| 尋找檔案 | `Bash(find . -name *.py)` |
+
+**發送 DM 詢問（需要手動確認）**
+
+| 操作類型 | 範例 |
+|----------|------|
+| 寫入 / 編輯 | `Write(file.py)`、`Edit(file.py)` |
+| 執行程式 | `Bash(python script.py)` |
+| 刪除 | `Bash(rm -rf ...)` |
+| 安裝套件 | `Bash(pip install ...)` |
+| Git 操作 | `Bash(git push)` |
+| 下載 | `Bash(curl ...)` |
+
+需要手動確認時，DM 格式如下：
 
 ```
-⚠️ Claude 需要確認
-┌─────────────────────────────────┐
-│ Read file                       │
-│ Read(~/project/file.json)       │
-│ Do you want to proceed?         │
-│   > 1. Yes                      │
-│   2. Yes, allow reading from... │
-│   3. No                         │
-└─────────────────────────────────┘
-[ 1. Yes ]  [ 2. Yes, allow... ]  [ 3. No ]  [ ✕ 取消 ]
+📖 讀取檔案                    ← 圖示 + 操作類型標題
+┌─────────────────────────────┐
+│ Read(~/project/file.py)     │  ← 具體操作內容
+└─────────────────────────────┘
+選項
+  1. Yes
+  2. Yes, allow reading from ~/project/ during this session
+  3. No
+
+[ 1. Yes ]  [ 2. Yes, allow... ]  [ ⚡ 全部允許 ]  [ ✕ 取消 ]
 ```
+
+操作類型圖示：
+- 📖 讀取檔案
+- ⚡ 執行指令
+- ✏️ 寫入 / 編輯檔案
+- ⚠️ 執行敏感指令
+- 🔧 讀取 + 執行指令
 
 點擊按鈕即可授權，無需打字。逾時 5 分鐘未回覆，自動送出 Ctrl-C 取消。
+
+### 全部允許模式
+
+點擊 **⚡ 全部允許** 按鈕後，後續**所有**操作（包含寫入 / 敏感指令）都會自動批准，不再發送 DM。
+
+關閉方式：發送私訊給 ClaudeBridge Bot：
+
+```
+/auto off
+```
 
 ### 完成通知
 
@@ -208,13 +250,29 @@ http://localhost:8765/docs
 
 | 端點 | 說明 |
 |------|------|
-| `GET /status` | 查詢目前狀態（IDLE / WAITING） |
+| `GET /status` | 查詢目前狀態（IDLE / WAITING）及全部允許模式 |
 | `GET /screen` | 取得目前 pyte 畫面（診斷卡住用） |
 | `POST /restart` | 重啟 claude 進程 |
+| `POST /auto_approve` | 切換全部允許模式（`{"enabled": true/false}`） |
 | `POST /output` | PTY → Discord 輸出（內部使用） |
 | `POST /prompt` | PTY → Discord 確認提示（內部使用） |
 | `POST /reply` | Discord → PTY 授權回覆（內部使用） |
 | `POST /input` | Discord → PTY 指令輸入（內部使用） |
+
+---
+
+## Log 記錄
+
+系統運行 log 存放於 `logs/bot.log`，自動 Rotating（5 MB × 5 份）。
+
+| 層級 | 說明 |
+|------|------|
+| INFO | 重要事件：Bot 上線、授權流程、自動批准 |
+| DEBUG | 詳細追蹤：每行 PTY 輸出的路由決策 |
+| WARNING | 靜默超時、PTY 重啟 |
+| ERROR | API 呼叫失敗、Discord 發送失敗 |
+
+控制台只顯示 INFO 以上；`logs/bot.log` 記錄全部 DEBUG 細節。
 
 ---
 
@@ -242,17 +300,19 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 ```
 discord_claude_bot/
 ├── main.py                     # 統一啟動入口
+├── logger.py                   # 共用 logging 設定（Rotating file + console）
 ├── api/
 │   ├── models.py               # Pydantic 資料結構
-│   ├── state.py                # 全域狀態
-│   └── server.py               # FastAPI 端點
+│   ├── state.py                # 全域狀態（含 auto_approve 旗標）
+│   └── server.py               # FastAPI 端點（含唯讀自動批准邏輯）
 ├── pty_worker/
 │   ├── manager.py              # PTY 進程管理
 │   ├── renderer.py             # pyte 終端機渲染
 │   └── router.py               # 輸出路由狀態機
 ├── bots/
 │   ├── claude_code.py          # ClaudeCode Bot
-│   └── bridge.py               # Bridge Bot（授權按鈕）
+│   └── bridge.py               # Bridge Bot（授權按鈕 + 顯示解析）
+├── logs/                       # 運行 log（不進 git）
 ├── requirements.txt
 ├── .env                        # 環境變數（不進 git）
 └── .env.example                # 環境變數範本

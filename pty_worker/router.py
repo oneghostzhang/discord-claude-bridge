@@ -6,6 +6,9 @@ import httpx
 
 from .manager import ClaudePtyManager
 from .renderer import ScreenRenderer
+from logger import get_logger
+
+_logger = get_logger("router")
 
 # ── 確認提示結束標誌（看到這行才確認是真正的授權提示）─────────
 PROMPT_END = re.compile(
@@ -85,9 +88,8 @@ RESTART_DELAY = 5
 SILENCE_WARN_SECONDS = 180
 
 
-def _log(msg: str):
-    ts = time.strftime("%H:%M:%S")
-    print(f"[{ts}][Router] {msg}")
+def _log(msg: str, level: str = "debug"):
+    getattr(_logger, level)(msg)
 
 
 class OutputRouter:
@@ -107,6 +109,7 @@ class OutputRouter:
         self._output_buffer = ""
         self._last_chunk_time = 0.0
         self._pending_prompt: list[str] = []
+        self._pending_start_time: float = 0.0  # 開始累積 pending 的時間
         self._recent_context: list[str] = []   # 最近 N 行輸出，作為授權提示的上下文
         self._state = "IDLE"
         self._start_time = time.monotonic()
@@ -117,13 +120,13 @@ class OutputRouter:
 
     async def run(self):
         asyncio.create_task(self._flush_loop())
-        _log("OutputRouter 啟動，冷卻期 6 秒")
+        _log("OutputRouter 啟動，冷卻期 6 秒", "info")
 
         while True:
             chunk = await self.pty.output_queue.get()
 
             if chunk is None:
-                _log("PTY 進程結束，準備重啟")
+                _log("PTY 進程結束，準備重啟", "warning")
                 await self._post("/output", {"text": f"⚠️ Claude process 已結束，{RESTART_DELAY} 秒後自動重啟…"})
                 await asyncio.sleep(RESTART_DELAY)
                 self._start_time = time.monotonic()
@@ -154,7 +157,7 @@ class OutputRouter:
         # 冷卻期剛結束，初始化靜默計時器
         if self._last_any_output is None:
             self._last_any_output = time.monotonic()
-            _log("冷卻期結束，開始正常路由")
+            _log("冷卻期結束，開始正常路由", "info")
 
         # RAW log：記錄所有從 pyte 出來的行（過濾前）
         _log(f"[RAW]    {stripped[:100]}")
@@ -182,28 +185,30 @@ class OutputRouter:
 
         if is_end:
             self._pending_prompt.append(stripped)
-            _log(f"[PROMPT_END] 偵測到授權提示，共 {len(self._pending_prompt)} 行")
+            _log(f"[PROMPT_END] 偵測到授權提示，共 {len(self._pending_prompt)} 行", "info")
             await self._flush_output()
             await self._dispatch_prompt()
             self._recent_context.clear()
         elif is_option:
+            if not self._pending_prompt:
+                self._pending_start_time = asyncio.get_event_loop().time()
             self._pending_prompt.append(stripped)
             _log(f"[OPTION]  暫存選項行")
         else:
             if self._pending_prompt:
-                _log(f"[PENDING→OUTPUT] 暫存 {len(self._pending_prompt)} 行轉為一般輸出")
-                for l in self._pending_prompt:
-                    self._output_buffer += l + "\n"
-                self._pending_prompt.clear()
-
-            _log(f"[OUTPUT]  → 加入緩衝區")
-            self._output_buffer += stripped + "\n"
-            self._last_chunk_time = asyncio.get_event_loop().time()
-            self._last_any_output = time.monotonic()
-            # 保留最近 6 行作為授權提示的上下文
-            self._recent_context.append(stripped)
-            if len(self._recent_context) > 6:
-                self._recent_context.pop(0)
+                # 選項行之間出現非選項行（如 Claude Code 的 "project" 標籤）
+                # 繼續暫存等待 PROMPT_END，不要提前 flush
+                self._pending_prompt.append(stripped)
+                _log(f"[PENDING-CTX] 非選項行暫存（等待 PROMPT_END）")
+            else:
+                _log(f"[OUTPUT]  → 加入緩衝區")
+                self._output_buffer += stripped + "\n"
+                self._last_chunk_time = asyncio.get_event_loop().time()
+                self._last_any_output = time.monotonic()
+                # 保留最近 6 行作為授權提示的上下文
+                self._recent_context.append(stripped)
+                if len(self._recent_context) > 6:
+                    self._recent_context.pop(0)
 
     async def _dispatch_prompt(self):
         context = "\n".join(self._recent_context)
@@ -211,31 +216,31 @@ class OutputRouter:
         prompt_text = f"{context}\n\n{options}".strip() if context else options
         self._pending_prompt.clear()
         self._state = "WAITING"
-        _log(f"[WAITING] 送出 /prompt，等待用戶授權（最多 300 秒）")
+        _log(f"[WAITING] 送出 /prompt，等待用戶授權（最多 300 秒）", "info")
 
         resp = await self._post("/prompt", {"text": prompt_text}, timeout=310.0)
 
         if resp:
             data = resp.json()
             if data.get("timeout"):
-                _log("[TIMEOUT] 用戶未在時限內回覆，已送出 Ctrl-C")
+                _log("[TIMEOUT] 用戶未在時限內回覆，已送出 Ctrl-C", "warning")
             else:
                 reply = (data.get("reply") or "").strip()
                 if reply and reply != "__cancel__":
                     nav = _option_to_nav(reply)
-                    _log(f"[REPLY]   選項 {reply!r} → 鍵盤序列 {nav!r} + \\r")
+                    _log(f"[REPLY]   選項 {reply!r} → 鍵盤序列 {nav!r} + \\r", "info")
                     self.pty.write(nav)
                 else:
-                    _log("[CANCEL]  用戶取消，送出 Ctrl-C")
+                    _log("[CANCEL]  用戶取消，送出 Ctrl-C", "info")
                     self.pty.sendintr()
         else:
-            _log("[ERROR]   /prompt 請求失敗，送出 Ctrl-C")
+            _log("[ERROR]   /prompt 請求失敗，送出 Ctrl-C", "error")
             self.pty.sendintr()
 
         self._state = "IDLE"
         self._last_any_output = time.monotonic()
         self.renderer.reset_tracking()
-        _log("[IDLE]    授權完成，恢復正常輸出")
+        _log("[IDLE]    授權完成，恢復正常輸出", "info")
 
     async def _flush_output(self):
         if not self._output_buffer.strip():
@@ -263,18 +268,26 @@ class OutputRouter:
                 _warned = False
                 await self._flush_output()
 
+            # 選項暫存逾時：累積超過 2 秒未收到 PROMPT_END，視為一般輸出
+            if self._pending_prompt and (now - self._pending_start_time) >= 2.0:
+                _log(f"[PENDING→OUTPUT] 選項暫存逾時，{len(self._pending_prompt)} 行轉為一般輸出", "debug")
+                for l in self._pending_prompt:
+                    self._output_buffer += l + "\n"
+                self._pending_prompt.clear()
+                self._last_chunk_time = now
+
             # 靜默超時：只在冷卻期結束且有收過至少一行輸出後才計算
             if self._last_any_output is not None and self._state == "IDLE":
                 silent_secs = time.monotonic() - self._last_any_output
                 if silent_secs > SILENCE_WARN_SECONDS and not _warned:
                     dump = self._screen_dump()
-                    _log(f"[SCREEN]\n{dump}")
+                    _log(f"[SCREEN]\n{dump}", "debug")
                     # 判斷是 idle（等待輸入）還是真正卡住
                     if "? for shortcuts" in dump:
-                        _log("[IDLE-DONE] Claude Code 已完成並等待下一個指令")
+                        _log("[IDLE-DONE] Claude Code 已完成並等待下一個指令", "info")
                         await self._post("/output", {"text": "✅ Claude Code 完成回覆，等待下一個指令。"})
                     else:
-                        _log(f"[WARN] Claude Code 已靜默 {silent_secs:.0f} 秒，可能卡在未偵測到的提示")
+                        _log(f"[WARN] Claude Code 已靜默 {silent_secs:.0f} 秒，可能卡在未偵測到的提示", "warning")
                         await self._post("/output", {
                             "text": f"⚠️ Claude Code 已靜默 {silent_secs:.0f} 秒。目前畫面：\n```\n{dump[:1200]}\n```"
                         })
@@ -293,5 +306,5 @@ class OutputRouter:
                     timeout=timeout,
                 )
         except Exception as e:
-            _log(f"POST {path} 失敗：{e}")
+            _log(f"POST {path} 失敗：{e}", "error")
             return None

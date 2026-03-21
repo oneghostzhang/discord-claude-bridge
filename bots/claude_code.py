@@ -1,6 +1,9 @@
 import httpx
 import discord
 from discord.ext import commands
+from logger import get_logger
+
+_log = get_logger("claude_code")
 
 
 class ClaudeCodeBot(commands.Bot):
@@ -20,7 +23,7 @@ class ClaudeCodeBot(commands.Bot):
 
     async def on_ready(self):
         self._target_user = await self.fetch_user(self.target_user_id)
-        print(f"✅ ClaudeCode Bot 上線：{self.user}")
+        _log.info(f"ClaudeCode Bot 上線：{self.user}")
 
     async def on_message(self, message: discord.Message):
         if message.author.bot:
@@ -41,7 +44,7 @@ class ClaudeCodeBot(commands.Bot):
         if not content:
             return
 
-        print(f"[ClaudeCode] → {content}")
+        _log.info(f"收到指令 → {content[:80]}")
         try:
             async with httpx.AsyncClient() as client:
                 await client.post(
@@ -50,7 +53,7 @@ class ClaudeCodeBot(commands.Bot):
                     timeout=10.0,
                 )
         except Exception as e:
-            print(f"[ClaudeCode] /input 失敗：{e}")
+            _log.error(f"/input 失敗：{e}")
 
     async def send_output(self, text: str):
         """由 FastAPI /output 端點呼叫，將 Claude Code 輸出發到頻道"""
@@ -67,4 +70,4 @@ class ClaudeCodeBot(commands.Bot):
                     await target.send(chunk)
                 text = text[len(chunk):].lstrip("\n")
         except Exception as e:
-            print(f"[ClaudeCode] 發送失敗：{e}")
+            _log.error(f"發送失敗：{e}")
