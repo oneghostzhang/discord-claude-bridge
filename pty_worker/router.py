@@ -125,8 +125,11 @@ class OutputRouter:
         # RAW log：記錄所有從 pyte 出來的行（過濾前）
         _log(f"[RAW]    {stripped[:100]}")
 
-        # UI 裝飾文字直接丟棄
-        if _is_noise(stripped):
+        # PROMPT_END 優先判斷（避免被 NOISE 過濾器吃掉）
+        is_end = bool(PROMPT_END.search(stripped))
+
+        # UI 裝飾文字直接丟棄（但 PROMPT_END 行不丟棄）
+        if not is_end and _is_noise(stripped):
             _log(f"[NOISE]  ↑ 上行被過濾")
             return
 
@@ -135,7 +138,6 @@ class OutputRouter:
             _log("[WAITING] 忽略上行（等待授權中）")
             return
 
-        is_end = bool(PROMPT_END.search(stripped))
         is_option = bool(OPTION_LINE.match(stripped))
 
         if is_end:
