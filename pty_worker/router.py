@@ -25,6 +25,21 @@ PROMPT_END = re.compile(
     re.IGNORECASE,
 )
 
+# Claude Code UI 的固定裝飾文字，直接忽略，不當作輸出或提示
+NOISE_LINES = re.compile(
+    r"^\s*("
+    r"\? for shortcuts"
+    r"|ctrl\+g to edit"
+    r"|medium\s*[·•]\s*/effort"
+    r"|low\s*[·•]\s*/effort"
+    r"|high\s*[·•]\s*/effort"
+    r"|max\s*[·•]\s*/effort"
+    r"|[─═]{10,}"           # 分隔線
+    r"|>\s*$"               # 空的輸入提示符
+    r")\s*$",
+    re.IGNORECASE,
+)
+
 RESTART_DELAY = 5  # 進程結束後幾秒自動重啟
 
 
@@ -72,6 +87,10 @@ class OutputRouter:
     async def _route_line(self, line: str):
         stripped = line.strip()
         if not stripped:
+            return
+
+        # Claude Code UI 裝飾文字，直接丟棄
+        if NOISE_LINES.match(stripped):
             return
 
         # 等待授權中，忽略所有新輸出
