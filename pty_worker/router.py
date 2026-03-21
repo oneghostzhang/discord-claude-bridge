@@ -17,26 +17,35 @@ PROMPT_END = re.compile(
 OPTION_LINE = re.compile(r"^\s*[>\*]?\s*\d+[\.\)]\s+\S")
 
 # ── Claude Code UI 裝飾文字，直接丟棄 ─────────────────────────
-NOISE_LINES = re.compile(
-    r"^\s*("
-    r"\? for shortcuts"
-    r"|ctrl\+[a-z] to"              # ctrl+g to edit in Notepad 等
-    r"|tab to"                       # tab to amend / tab to autocomplete
-    r"|auto-updating"
-    r"|experimental\s*[·•]"
-    r"|inbound messages will be"
-    r"|listening for channel"
-    r"|restart claude code"
-    r"|prompt injection"
-    r"|medium\s*[·•]|low\s*[·•]|high\s*[·•]|max\s*[·•]"  # effort
-    r"|[─═│╭╮╰╯├┤┬┴┼]{3,}"         # box-drawing 分隔線
-    r"|[|]{1}[\s─]{3,}"             # │ 開頭的框線
-    r"|>\s*$"                        # 空輸入提示符
-    r"|claude code has switched"     # 版本升級提示
-    r"|run `claude install"          # 安裝提示
-    r")\s*$",
-    re.IGNORECASE,
-)
+# 使用 search 而非完整匹配，因為 pyte 會把同一橫排多欄合併成一行
+NOISE_PATTERNS = [
+    re.compile(r"\? for shortcuts", re.IGNORECASE),
+    re.compile(r"ctrl\+[a-z]", re.IGNORECASE),           # ctrl+g / ctrl+r 等
+    re.compile(r"\btab to (amend|autocomplete)", re.IGNORECASE),
+    re.compile(r"auto-updating", re.IGNORECASE),
+    re.compile(r"experimental\s*[·•]", re.IGNORECASE),
+    re.compile(r"inbound messages will be", re.IGNORECASE),
+    re.compile(r"listening for channel messages", re.IGNORECASE),
+    re.compile(r"restart claude code without", re.IGNORECASE),
+    re.compile(r"prompt injection risk", re.IGNORECASE),
+    re.compile(r"claude code has switched", re.IGNORECASE),
+    re.compile(r"run `claude install", re.IGNORECASE),
+    re.compile(r"mcp server failed", re.IGNORECASE),
+    re.compile(r"tips for getting started", re.IGNORECASE),
+    re.compile(r"run /init to create", re.IGNORECASE),
+    re.compile(r"welcome back", re.IGNORECASE),
+    re.compile(r"recent activity", re.IGNORECASE),
+    re.compile(r"no recent activity", re.IGNORECASE),
+    re.compile(r"sonnet\s+\d+[\.\d]*\s*[·•]", re.IGNORECASE),   # Sonnet 4.6 · Claude Pro
+    re.compile(r"claude pro\b", re.IGNORECASE),
+    re.compile(r"^\s*[─═│╭╮╰╯├┤┬┴┼|]{3,}\s*$"),         # box-drawing 純裝飾行
+    re.compile(r"^\s*>\s*$"),                              # 空輸入提示符
+    re.compile(r"\bmedium\s*[·•]\s*/effort\b", re.IGNORECASE),
+    re.compile(r"\b(low|high|max)\s*[·•]\s*/effort\b", re.IGNORECASE),
+]
+
+def _is_noise(text: str) -> bool:
+    return any(p.search(text) for p in NOISE_PATTERNS)
 
 # 啟動後忽略前幾秒的輸出（welcome screen）
 STARTUP_MUTE_SECONDS = 6
@@ -67,6 +76,7 @@ class OutputRouter:
         self._pending_prompt: list[str] = []   # 暫存疑似提示的行
         self._state = "IDLE"
         self._start_time = time.monotonic()
+        self._last_any_output = time.monotonic()  # 任何非 noise 輸出的最後時間
 
     def _in_startup_mute(self) -> bool:
         return (time.monotonic() - self._start_time) < STARTUP_MUTE_SECONDS
@@ -106,8 +116,8 @@ class OutputRouter:
             return
 
         # UI 裝飾文字直接丟棄
-        if NOISE_LINES.match(stripped):
-            _log(f"[NOISE]  {stripped[:60]}")
+        if _is_noise(stripped):
+            _log(f"[NOISE]  {stripped[:80]}")
             return
 
         # 等待授權中，忽略所有新輸出
@@ -139,6 +149,7 @@ class OutputRouter:
             _log(f"[OUTPUT]  {stripped[:80]}")
             self._output_buffer += stripped + "\n"
             self._last_chunk_time = asyncio.get_event_loop().time()
+            self._last_any_output = time.monotonic()
 
     async def _dispatch_prompt(self):
         prompt_text = "\n".join(self._pending_prompt)
@@ -178,14 +189,24 @@ class OutputRouter:
         await self._post("/output", {"text": f"```\n{text[:1800]}\n```"})
 
     async def _flush_loop(self):
-        """定期將緩衝區輸出刷新到 Discord"""
+        """定期將緩衝區輸出刷新到 Discord，並偵測靜默超時"""
+        SILENCE_WARN = 30   # 秒：超過這麼久沒有任何輸出，印警告
+        _warned = False
         while True:
             await asyncio.sleep(1.2)
             if self._state == "WAITING":
                 continue
             now = asyncio.get_event_loop().time()
             if self._output_buffer.strip() and (now - self._last_chunk_time) >= 0.8:
+                _warned = False
                 await self._flush_output()
+
+            # 靜默超時偵測（只在冷卻期結束後才計算）
+            if not self._in_startup_mute():
+                silent_secs = time.monotonic() - self._last_any_output
+                if silent_secs > SILENCE_WARN and not _warned and self._state == "IDLE":
+                    _log(f"[WARN] Claude Code 已靜默 {silent_secs:.0f} 秒，可能卡在未偵測到的提示")
+                    _warned = True
 
     async def _post(
         self, path: str, data: dict, timeout: float = 10.0
