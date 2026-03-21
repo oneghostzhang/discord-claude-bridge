@@ -17,10 +17,10 @@ PROMPT_END = re.compile(
 OPTION_LINE = re.compile(r"^\s*[>\*]?\s*\d+[\.\)]\s+\S")
 
 # ── Claude Code UI 裝飾文字，直接丟棄 ─────────────────────────
-# 使用 search 而非完整匹配，因為 pyte 會把同一橫排多欄合併成一行
+# 使用 search，因為 pyte 會把同一橫排多欄合併成一行
 NOISE_PATTERNS = [
     re.compile(r"\? for shortcuts", re.IGNORECASE),
-    re.compile(r"ctrl\+[a-z]", re.IGNORECASE),           # ctrl+g / ctrl+r 等
+    re.compile(r"ctrl\+[a-z]", re.IGNORECASE),
     re.compile(r"\btab to (amend|autocomplete)", re.IGNORECASE),
     re.compile(r"auto-updating", re.IGNORECASE),
     re.compile(r"experimental\s*[·•]", re.IGNORECASE),
@@ -36,10 +36,10 @@ NOISE_PATTERNS = [
     re.compile(r"welcome back", re.IGNORECASE),
     re.compile(r"recent activity", re.IGNORECASE),
     re.compile(r"no recent activity", re.IGNORECASE),
-    re.compile(r"sonnet\s+\d+[\.\d]*\s*[·•]", re.IGNORECASE),   # Sonnet 4.6 · Claude Pro
+    re.compile(r"sonnet\s+\d+[\.\d]*\s*[·•]", re.IGNORECASE),
     re.compile(r"claude pro\b", re.IGNORECASE),
-    re.compile(r"^\s*[─═│╭╮╰╯├┤┬┴┼|]{3,}\s*$"),         # box-drawing 純裝飾行
-    re.compile(r"^\s*>\s*$"),                              # 空輸入提示符
+    re.compile(r"^\s*[─═│╭╮╰╯├┤┬┴┼|]{3,}\s*$"),
+    re.compile(r"^\s*>\s*$"),
     re.compile(r"\bmedium\s*[·•]\s*/effort\b", re.IGNORECASE),
     re.compile(r"\b(low|high|max)\s*[·•]\s*/effort\b", re.IGNORECASE),
 ]
@@ -47,23 +47,23 @@ NOISE_PATTERNS = [
 def _is_noise(text: str) -> bool:
     return any(p.search(text) for p in NOISE_PATTERNS)
 
-# 啟動後忽略前幾秒的輸出（welcome screen）
 STARTUP_MUTE_SECONDS = 6
 RESTART_DELAY = 5
+SILENCE_WARN_SECONDS = 30
 
 
 def _log(msg: str):
-    print(f"[Router] {msg}")
+    ts = time.strftime("%H:%M:%S")
+    print(f"[{ts}][Router] {msg}")
 
 
 class OutputRouter:
     """
     讀取 PTY 輸出，判斷是一般輸出或授權提示，呼叫對應 FastAPI 端點。
 
-    狀態機（簡化版）：
-      IDLE    → 收到 PROMPT_END → 送出 /prompt → WAITING
-      WAITING → 收到 reply      → 寫回 PTY     → IDLE
-      其他行全部累積到 output buffer，定期 flush 到 /output
+    狀態機：
+      IDLE    → 收到 PROMPT_END → WAITING → IDLE
+      其他行累積到 output buffer，定期 flush
     """
 
     def __init__(self, pty: ClaudePtyManager, api_host: str, api_port: int):
@@ -73,17 +73,17 @@ class OutputRouter:
 
         self._output_buffer = ""
         self._last_chunk_time = 0.0
-        self._pending_prompt: list[str] = []   # 暫存疑似提示的行
+        self._pending_prompt: list[str] = []
         self._state = "IDLE"
         self._start_time = time.monotonic()
-        self._last_any_output = time.monotonic()  # 任何非 noise 輸出的最後時間
+        self._last_any_output: float | None = None  # None = 冷卻期尚未結束
 
     def _in_startup_mute(self) -> bool:
         return (time.monotonic() - self._start_time) < STARTUP_MUTE_SECONDS
 
     async def run(self):
         asyncio.create_task(self._flush_loop())
-        _log("OutputRouter 啟動")
+        _log("OutputRouter 啟動，冷卻期 6 秒")
 
         while True:
             chunk = await self.pty.output_queue.get()
@@ -92,7 +92,8 @@ class OutputRouter:
                 _log("PTY 進程結束，準備重啟")
                 await self._post("/output", {"text": f"⚠️ Claude process 已結束，{RESTART_DELAY} 秒後自動重啟…"})
                 await asyncio.sleep(RESTART_DELAY)
-                self._start_time = time.monotonic()   # 重啟後重設冷卻
+                self._start_time = time.monotonic()
+                self._last_any_output = None
                 self._state = "IDLE"
                 self._pending_prompt.clear()
                 self._output_buffer = ""
@@ -111,42 +112,48 @@ class OutputRouter:
         if not stripped:
             return
 
-        # 啟動冷卻期：丟棄所有輸出（避免 welcome screen 噴到 Discord）
+        # 啟動冷卻期
         if self._in_startup_mute():
+            _log(f"[MUTE]   {stripped[:80]}")
             return
+
+        # 冷卻期剛結束，初始化靜默計時器
+        if self._last_any_output is None:
+            self._last_any_output = time.monotonic()
+            _log("冷卻期結束，開始正常路由")
+
+        # RAW log：記錄所有從 pyte 出來的行（過濾前）
+        _log(f"[RAW]    {stripped[:100]}")
 
         # UI 裝飾文字直接丟棄
         if _is_noise(stripped):
-            _log(f"[NOISE]  {stripped[:80]}")
+            _log(f"[NOISE]  ↑ 上行被過濾")
             return
 
-        # 等待授權中，忽略所有新輸出
+        # 等待授權中
         if self._state == "WAITING":
+            _log("[WAITING] 忽略上行（等待授權中）")
             return
 
         is_end = bool(PROMPT_END.search(stripped))
         is_option = bool(OPTION_LINE.match(stripped))
 
         if is_end:
-            # 看到 PROMPT_END → 確認為授權提示，連同之前暫存的行一起送出
             self._pending_prompt.append(stripped)
             _log(f"[PROMPT_END] 偵測到授權提示，共 {len(self._pending_prompt)} 行")
-            await self._flush_output()        # 先把輸出 buffer 清空
+            await self._flush_output()
             await self._dispatch_prompt()
         elif is_option:
-            # 選項行：暫存，等 PROMPT_END 確認
             self._pending_prompt.append(stripped)
-            _log(f"[OPTION]  {stripped[:60]}")
+            _log(f"[OPTION]  暫存選項行")
         else:
-            # 一般輸出
             if self._pending_prompt:
-                # 之前暫存的選項行沒等到 PROMPT_END → 視為一般輸出
                 _log(f"[PENDING→OUTPUT] 暫存 {len(self._pending_prompt)} 行轉為一般輸出")
                 for l in self._pending_prompt:
                     self._output_buffer += l + "\n"
                 self._pending_prompt.clear()
 
-            _log(f"[OUTPUT]  {stripped[:80]}")
+            _log(f"[OUTPUT]  → 加入緩衝區")
             self._output_buffer += stripped + "\n"
             self._last_chunk_time = asyncio.get_event_loop().time()
             self._last_any_output = time.monotonic()
@@ -176,6 +183,7 @@ class OutputRouter:
             self.pty.sendintr()
 
         self._state = "IDLE"
+        self._last_any_output = time.monotonic()
         self.renderer.reset_tracking()
         _log("[IDLE]    授權完成，恢復正常輸出")
 
@@ -189,8 +197,6 @@ class OutputRouter:
         await self._post("/output", {"text": f"```\n{text[:1800]}\n```"})
 
     async def _flush_loop(self):
-        """定期將緩衝區輸出刷新到 Discord，並偵測靜默超時"""
-        SILENCE_WARN = 30   # 秒：超過這麼久沒有任何輸出，印警告
         _warned = False
         while True:
             await asyncio.sleep(1.2)
@@ -201,12 +207,14 @@ class OutputRouter:
                 _warned = False
                 await self._flush_output()
 
-            # 靜默超時偵測（只在冷卻期結束後才計算）
-            if not self._in_startup_mute():
+            # 靜默超時：只在冷卻期結束且有收過至少一行輸出後才計算
+            if self._last_any_output is not None and self._state == "IDLE":
                 silent_secs = time.monotonic() - self._last_any_output
-                if silent_secs > SILENCE_WARN and not _warned and self._state == "IDLE":
+                if silent_secs > SILENCE_WARN_SECONDS and not _warned:
                     _log(f"[WARN] Claude Code 已靜默 {silent_secs:.0f} 秒，可能卡在未偵測到的提示")
                     _warned = True
+                elif silent_secs <= SILENCE_WARN_SECONDS:
+                    _warned = False
 
     async def _post(
         self, path: str, data: dict, timeout: float = 10.0
