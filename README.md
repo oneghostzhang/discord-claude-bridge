@@ -205,6 +205,25 @@ http://localhost:8765/docs
 
 ---
 
+## 已知問題
+
+**Discord 出現大量 `? for shortcuts` 垃圾訊息**
+pyte 渲染器會抓到 Claude Code UI 底部的 hint 文字（如 `? for shortcuts`、`medium · /effort`），
+並當作一般輸出傳到頻道。目前尚未過濾，待修。
+暫時處理：忽略這些訊息，不影響實際功能。
+
+**`--channels` 格式**
+`CLAUDE_CMD` 必須使用完整 tag 格式，否則報錯：
+```env
+# 正確
+CLAUDE_CMD=claude --channels plugin:discord@claude-plugins-official
+
+# 錯誤（缺少 tag 前綴）
+CLAUDE_CMD=claude --channels discord
+```
+
+---
+
 ## 常見問題
 
 **`PrivilegedIntentsRequired` 錯誤**
