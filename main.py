@@ -40,6 +40,7 @@ async def main():
     await pty_manager.start()
 
     router = OutputRouter(pty_manager, API_HOST, API_PORT)
+    state.get_screen = router._screen_dump
 
     try:
         async with asyncio.TaskGroup() as tg:

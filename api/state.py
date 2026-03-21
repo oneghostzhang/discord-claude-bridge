@@ -13,6 +13,7 @@ class AppState:
     pty: "ClaudePtyManager"
     code_bot: "ClaudeCodeBot"
     bridge_bot: "ClaudeBridgeBot"
+    get_screen: "callable | None" = None  # 由 OutputRouter 注入
 
     status: str = "IDLE"          # IDLE | WAITING
     _reply_event: asyncio.Event = field(default_factory=asyncio.Event)

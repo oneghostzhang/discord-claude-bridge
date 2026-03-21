@@ -1,28 +1,28 @@
 # Discord Claude Code Bridge
 
-透過 Discord 從手機遠端授權 Claude Code 操作，無需守在電腦前。
+透過 Discord 從手機遠端控制 Claude Code，無需守在電腦前。
 
 ---
 
 ## 架構總覽
 
 ```
-[claude --channels]
-        ↓ PTY
-  pty_worker/router.py     ← 判斷輸出類型（一般輸出 / 確認提示）
-        ↓             ↓
-  POST /output    POST /prompt
-        ↓             ↓
-  FastAPI Server (localhost:8765)
-        ↓             ↓
+[claude（PTY）]
+       ↓
+ pty_worker/router.py   ← 狀態機，判斷輸出類型
+       ↓             ↓
+ POST /output    POST /prompt
+       ↓             ↓
+ FastAPI Server（localhost:8765）
+       ↓             ↓
 ClaudeCode Bot   Bridge Bot
-        ↓             ↓
-  Discord 頻道   手機 DM + 按鈕
-  （顯示輸出）   （授權 / 取消）
+       ↓             ↓
+ Discord 頻道    手機 DM + 按鈕
+ （輸出顯示）    （授權確認）
                       ↓
                POST /reply
                       ↓
-             寫回 PTY → claude
+             方向鍵導航 + Enter → PTY
 ```
 
 ### 元件說明
@@ -33,15 +33,26 @@ ClaudeCode Bot   Bridge Bot
 | Screen Renderer | `pty_worker/renderer.py` | pyte 解析終端機控制字元，還原純文字 |
 | Output Router | `pty_worker/router.py` | 狀態機判斷輸出類型，呼叫 FastAPI |
 | FastAPI Server | `api/server.py` | 協調 PTY ↔ Discord 的所有邏輯 |
-| ClaudeCode Bot | `bots/claude_code.py` | 接收你的指令寫入 PTY，轉發輸出到頻道 |
+| ClaudeCode Bot | `bots/claude_code.py` | 接收指令寫入 PTY，轉發輸出到頻道 |
 | Bridge Bot | `bots/bridge.py` | 確認提示以按鈕 DM 通知，回傳授權結果 |
 
 ### 狀態機
 
 ```
-IDLE ──→ ACCUMULATING ──→ WAITING ──→ IDLE
-         （收集提示行）    （等待授權）
+IDLE ──→ WAITING ──→ IDLE
+          （等待授權）
 ```
+
+### 授權提示處理邏輯
+
+1. Router 偵測到 `Esc to cancel` / `Enter to confirm` 等結束標誌（`PROMPT_END`）
+2. 收集選項行（`> 1. Yes`、`2. No` 等）加上最近 6 行輸出作為上下文
+3. 送出到 FastAPI `/prompt`（長輪詢，等待用戶回覆）
+4. Bridge Bot 以 Discord DM + 按鈕通知用戶
+5. 用戶點擊按鈕 → 送回選項編號 → 轉換成方向鍵序列 + Enter 寫入 PTY
+   - 選項 1（已預選）：直接送 Enter
+   - 選項 2：↓ 一次 + Enter
+   - 選項 3：↓ 兩次 + Enter
 
 ---
 
@@ -50,12 +61,12 @@ IDLE ──→ ACCUMULATING ──→ WAITING ──→ IDLE
 ### 前置需求
 
 - Python 3.11+
-- Node.js（用於安裝 Claude Code）
 - Claude Code CLI（需先登入）
 
 ```bash
+# 安裝 Claude Code（需要 Node.js 或使用官方安裝程式）
 npm install -g @anthropic-ai/claude-code
-claude          # 首次執行，完成 OAuth 登入後 Ctrl-C 離開
+claude          # 首次執行，完成登入後 Ctrl-C 離開
 ```
 
 ### Python 套件
@@ -77,13 +88,13 @@ pip install -r requirements.txt
 1. New Application → 輸入名稱（例如 `ClaudeCode`）→ Create
 2. 左側 **Bot** → Reset Token → Copy（儲存為 `DISCORD_TOKEN`）
 3. 開啟 **Message Content Intent**
-4. OAuth2 → URL Generator：Scopes 勾選 `bot` + `applications.commands`
+4. OAuth2 → URL Generator：Scopes 勾選 `bot`
 5. Bot Permissions 勾選：`Read Messages`、`Send Messages`、`Read Message History`
 6. 複製 URL 邀請到你的伺服器
 
 ### Bot 2 — Bridge Bot（`BRIDGE_TOKEN`）
 
-確認提示 / 授權按鈕用。
+確認提示 / 授權按鈕用（DM 發送）。
 
 1. New Application → 輸入名稱（例如 `ClaudeBridge`）→ Create
 2. 左側 **Bot** → Reset Token → Copy（儲存為 `BRIDGE_TOKEN`）
@@ -116,13 +127,9 @@ DISCORD_TOKEN=      # ClaudeCode Bot token
 BRIDGE_TOKEN=       # Bridge Bot token
 TARGET_USER_ID=     # 你的 Discord 用戶 ID
 
-CLAUDE_CMD=claude --channels     # Claude Code 啟動指令
+CLAUDE_CMD=claude   # Claude Code 啟動指令
 API_HOST=127.0.0.1
 API_PORT=8765
-
-# 選填：LM Studio（用於分析確認提示）
-LM_STUDIO_URL=http://localhost:1234/v1
-LM_STUDIO_MODEL=taide-lx-7b-chat
 ```
 
 ---
@@ -150,33 +157,50 @@ python main.py
 在 Discord 頻道 @mention ClaudeCode Bot：
 
 ```
-@ClaudeCode 幫我在這個資料夾建立一個 README
+@ClaudeCode 幫我分析這個資料夾的結構
 ```
 
 或透過私訊 ClaudeCode Bot 直接傳送。
 
 ### 授權確認提示
 
-當 Claude Code 需要確認時，Bridge Bot 會發送 DM：
+當 Claude Code 需要確認操作時，Bridge Bot 會發送 DM：
 
 ```
 ⚠️ Claude 需要確認
 ┌─────────────────────────────────┐
-│ Would you like to trust this    │
-│ folder?                         │
-│   1. Yes, trust this folder     │
-│   2. No, don't trust            │
+│ Read file                       │
+│ Read(~/project/file.json)       │
+│ Do you want to proceed?         │
+│   > 1. Yes                      │
+│   2. Yes, allow reading from... │
+│   3. No                         │
 └─────────────────────────────────┘
-[ 1. Yes, trust this folder ]  [ 2. No, don't trust ]  [ ✕ 取消 ]
+[ 1. Yes ]  [ 2. Yes, allow... ]  [ 3. No ]  [ ✕ 取消 ]
 ```
 
-點擊按鈕即可授權，無需打字。也可以在頻道 @mention Bridge Bot 回覆數字或 `yes`/`no`。
+點擊按鈕即可授權，無需打字。逾時 5 分鐘未回覆，自動送出 Ctrl-C 取消。
 
-逾時 5 分鐘未回覆，自動送出 Ctrl-C 取消。
+### 完成通知
+
+Claude Code 完成任務後，頻道會顯示：
+
+```
+✅ Claude Code 完成回覆，等待下一個指令。
+```
+
+### 速度提示
+
+Claude Code 預設使用 extended thinking（延伸思考），複雜任務可能花費數分鐘。
+簡單任務可加上 `/effort low` 降低思考深度：
+
+```
+@ClaudeCode 幫我讀這個檔案 /effort low
+```
 
 ### API（除錯用）
 
-FastAPI 自動產生文件，可在瀏覽器開啟：
+FastAPI 自動產生文件：
 
 ```
 http://localhost:8765/docs
@@ -185,42 +209,12 @@ http://localhost:8765/docs
 | 端點 | 說明 |
 |------|------|
 | `GET /status` | 查詢目前狀態（IDLE / WAITING） |
+| `GET /screen` | 取得目前 pyte 畫面（診斷卡住用） |
+| `POST /restart` | 重啟 claude 進程 |
 | `POST /output` | PTY → Discord 輸出（內部使用） |
 | `POST /prompt` | PTY → Discord 確認提示（內部使用） |
 | `POST /reply` | Discord → PTY 授權回覆（內部使用） |
 | `POST /input` | Discord → PTY 指令輸入（內部使用） |
-| `POST /restart` | 重啟 claude 進程 |
-
----
-
-## 選填：LM Studio
-
-啟用後，Bridge Bot 收到確認提示時會額外補上一句繁體中文說明。
-
-1. 安裝 [LM Studio](https://lmstudio.ai/) 並下載模型
-2. Local Server → Start Server（預設 port 1234）
-3. `.env` 填入 `LM_STUDIO_URL` 和 `LM_STUDIO_MODEL`
-
-未設定時程式正常運作，只是少了中文說明。
-
----
-
-## 已知問題
-
-**Discord 出現大量 `? for shortcuts` 垃圾訊息**
-pyte 渲染器會抓到 Claude Code UI 底部的 hint 文字（如 `? for shortcuts`、`medium · /effort`），
-並當作一般輸出傳到頻道。目前尚未過濾，待修。
-暫時處理：忽略這些訊息，不影響實際功能。
-
-**`--channels` 格式**
-`CLAUDE_CMD` 必須使用完整 tag 格式，否則報錯：
-```env
-# 正確
-CLAUDE_CMD=claude --channels plugin:discord@claude-plugins-official
-
-# 錯誤（缺少 tag 前綴）
-CLAUDE_CMD=claude --channels discord
-```
 
 ---
 
@@ -234,8 +228,9 @@ Developer Portal → 對應 Bot → Bot 頁面 → 開啟 Message Content Intent
 Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 ```
 
-**Slash Commands 沒出現**
-等待約 1 小時讓 Discord 同步，或重新邀請 Bot。
+**Claude Code 靜默超過 3 分鐘**
+頻道會出現 ⚠️ 警告並附上目前畫面截圖，可判斷是否卡在未偵測到的提示。
+也可手動查詢：`GET http://localhost:8765/screen`
 
 **支援 Mac / Linux 嗎**
 目前不支援，`winpty` 套件僅限 Windows。

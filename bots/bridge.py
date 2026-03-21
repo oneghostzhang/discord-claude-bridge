@@ -1,7 +1,5 @@
 import asyncio
-import json
 import re
-import urllib.request
 
 import httpx
 import discord
@@ -12,41 +10,7 @@ import os
 
 load_dotenv()
 
-LM_STUDIO_URL = os.environ.get("LM_STUDIO_URL", "")
-LM_STUDIO_MODEL = os.environ.get("LM_STUDIO_MODEL", "taide-lx-7b-chat")
-
 OPTION_RE = re.compile(r"^\s*[>\*]?\s*(\d+)[.\)]\s+(.+)$", re.MULTILINE)
-
-
-def _analyze_prompt(prompt_text: str) -> str:
-    """用 LM Studio 分析確認提示，回傳繁體中文說明（選填功能）"""
-    if not LM_STUDIO_URL:
-        return ""
-    try:
-        payload = json.dumps({
-            "model": LM_STUDIO_MODEL,
-            "messages": [{
-                "role": "user",
-                "content": (
-                    f"以下是 Claude Code 的確認提示，請用一句繁體中文簡短說明它要做什麼，"
-                    f"不要加任何前綴或標點符號以外的字：\n\n{prompt_text}"
-                ),
-            }],
-            "max_tokens": 100,
-            "temperature": 0.3,
-        }).encode()
-        req = urllib.request.Request(
-            f"{LM_STUDIO_URL}/chat/completions",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            data = json.loads(resp.read())
-            return data["choices"][0]["message"]["content"].strip()
-    except Exception as e:
-        print(f"[analyze_prompt] 失敗：{e}")
-        return ""
 
 
 # ── Discord UI 元件 ───────────────────────────────────────────
@@ -180,16 +144,6 @@ class ClaudeBridgeBot(commands.Bot):
                 await target.send(embed=embed, content="回覆 `yes`/`no` 或數字：")
         except Exception as e:
             print(f"[Bridge] send_prompt 失敗：{e}")
-
-        # 異步補發 LM Studio 分析說明（不阻塞按鈕顯示）
-        asyncio.create_task(self._send_analysis(text))
-
-    async def _send_analysis(self, prompt_text: str):
-        analysis = await asyncio.get_running_loop().run_in_executor(
-            None, _analyze_prompt, prompt_text
-        )
-        if analysis:
-            await self.notify(f"📋 {analysis}")
 
     async def notify(self, text: str):
         """發送純文字通知（上線提示、逾時通知等）"""

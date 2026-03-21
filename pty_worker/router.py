@@ -16,6 +16,22 @@ PROMPT_END = re.compile(
 # ── 選項行（數字清單）──────────────────────────────────────────
 OPTION_LINE = re.compile(r"^\s*[>\*]?\s*\d+[\.\)]\s+\S")
 
+# ── 方向鍵序列 ─────────────────────────────────────────────────
+_ARROW_DOWN = "\x1b[B"
+
+
+def _option_to_nav(reply: str) -> str:
+    """將選項編號轉換為方向鍵導航序列（不含末尾 Enter，由 pty.write 自動附加）。
+    Ink TUI 互動式選單只接受方向鍵 + Enter，直接輸入數字無效。
+    選項 1 已預選（> 在第 1 行），故 n-1 次下箭頭即可到達目標選項。
+    非數字回覆（如 yes/no 文字）直接傳遞。
+    """
+    try:
+        n = int(reply.strip())
+        return _ARROW_DOWN * (n - 1)
+    except (ValueError, TypeError):
+        return reply
+
 # ── Claude Code UI 裝飾文字，直接丟棄 ─────────────────────────
 # 使用 search，因為 pyte 會把同一橫排多欄合併成一行
 NOISE_PATTERNS = [
@@ -42,14 +58,31 @@ NOISE_PATTERNS = [
     re.compile(r"^\s*>\s*$"),
     re.compile(r"\bmedium\s*[·•]\s*/effort\b", re.IGNORECASE),
     re.compile(r"\b(low|high|max)\s*[·•]\s*/effort\b", re.IGNORECASE),
+    re.compile(r"esc to interrupt", re.IGNORECASE),
+    re.compile(r"─+\s*claude code\s*v[\d\.]+", re.IGNORECASE),  # 版本標頭行
 ]
 
 def _is_noise(text: str) -> bool:
     return any(p.search(text) for p in NOISE_PATTERNS)
 
+
+# ── 心跳行：更新活動計時器，但不發到 Discord（避免洗版）──────────
+# Claude Code extended thinking 的進度指示（前綴符號 + 單一動詞 + 省略號）
+# 動詞會輪換（Gallivanting / Grooving / Herding / 其他），用結構性正則一次處理
+HEARTBEAT_PATTERNS = [
+    # 結構：任意前綴符號 + 單一大寫動詞 + 省略號，可選 (thinking)
+    re.compile(r"^.{0,3}\s*[A-Z][a-z]+[…\.]{1,3}\s*(?:\(thinking\))?\s*$"),
+    re.compile(r"\(thought for \d+", re.IGNORECASE),
+    re.compile(r"^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s", re.UNICODE),   # braille spinner
+]
+
+def _is_heartbeat(text: str) -> bool:
+    return any(p.search(text) for p in HEARTBEAT_PATTERNS)
+
+
 STARTUP_MUTE_SECONDS = 6
 RESTART_DELAY = 5
-SILENCE_WARN_SECONDS = 30
+SILENCE_WARN_SECONDS = 180
 
 
 def _log(msg: str):
@@ -134,6 +167,12 @@ class OutputRouter:
             _log(f"[NOISE]  ↑ 上行被過濾")
             return
 
+        # 心跳行：更新活動計時器但不發到 Discord（例如 Gallivanting 思考進度）
+        if not is_end and _is_heartbeat(stripped):
+            self._last_any_output = time.monotonic()
+            _log(f"[HEARTBEAT] {stripped[:60]}")
+            return
+
         # 等待授權中
         if self._state == "WAITING":
             _log("[WAITING] 忽略上行（等待授權中）")
@@ -183,8 +222,9 @@ class OutputRouter:
             else:
                 reply = (data.get("reply") or "").strip()
                 if reply and reply != "__cancel__":
-                    _log(f"[REPLY]   寫入 PTY：{reply!r}")
-                    self.pty.write(reply)
+                    nav = _option_to_nav(reply)
+                    _log(f"[REPLY]   選項 {reply!r} → 鍵盤序列 {nav!r} + \\r")
+                    self.pty.write(nav)
                 else:
                     _log("[CANCEL]  用戶取消，送出 Ctrl-C")
                     self.pty.sendintr()
@@ -206,6 +246,12 @@ class OutputRouter:
         _log(f"[FLUSH]   送出 {len(text)} 字元到 Discord")
         await self._post("/output", {"text": f"```\n{text[:1800]}\n```"})
 
+    def _screen_dump(self) -> str:
+        """回傳 pyte 目前畫面的非空行（用於靜默診斷）"""
+        lines = [line.rstrip() for line in self.renderer.screen.display]
+        non_empty = [l for l in lines if l.strip()]
+        return "\n".join(non_empty[-20:])  # 最後 20 行
+
     async def _flush_loop(self):
         _warned = False
         while True:
@@ -221,7 +267,17 @@ class OutputRouter:
             if self._last_any_output is not None and self._state == "IDLE":
                 silent_secs = time.monotonic() - self._last_any_output
                 if silent_secs > SILENCE_WARN_SECONDS and not _warned:
-                    _log(f"[WARN] Claude Code 已靜默 {silent_secs:.0f} 秒，可能卡在未偵測到的提示")
+                    dump = self._screen_dump()
+                    _log(f"[SCREEN]\n{dump}")
+                    # 判斷是 idle（等待輸入）還是真正卡住
+                    if "? for shortcuts" in dump:
+                        _log("[IDLE-DONE] Claude Code 已完成並等待下一個指令")
+                        await self._post("/output", {"text": "✅ Claude Code 完成回覆，等待下一個指令。"})
+                    else:
+                        _log(f"[WARN] Claude Code 已靜默 {silent_secs:.0f} 秒，可能卡在未偵測到的提示")
+                        await self._post("/output", {
+                            "text": f"⚠️ Claude Code 已靜默 {silent_secs:.0f} 秒。目前畫面：\n```\n{dump[:1200]}\n```"
+                        })
                     _warned = True
                 elif silent_secs <= SILENCE_WARN_SECONDS:
                     _warned = False

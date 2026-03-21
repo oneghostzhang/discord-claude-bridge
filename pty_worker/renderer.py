@@ -22,6 +22,10 @@ class ScreenRenderer:
         return "\n".join(new_lines)
 
     def reset_tracking(self):
-        """確認提示處理完後呼叫，重置變動追蹤基準"""
-        self._prev_display = [line.rstrip() for line in self.screen.display]
+        """確認提示處理完後呼叫。
+        只清空比對基準（_prev_display），不重置 pyte screen 狀態機。
+        - 不重置 screen：保留 Ink TUI 的增量更新能力，避免畫面渲染中斷。
+        - 清空 _prev_display：讓後續出現相同文字的提示也能被偵測為「新內容」。
+        """
+        self._prev_display = [""] * len(self._prev_display)
         self.screen.dirty.clear()

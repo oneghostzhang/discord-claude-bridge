@@ -43,6 +43,11 @@ def create_app(state: AppState) -> FastAPI:
         state.pty.write(payload.text)
         return {"ok": True}
 
+    @app.get("/screen", summary="取得目前 pyte 畫面（診斷用）")
+    async def get_screen():
+        dump = state.get_screen() if state.get_screen else "(未初始化)"
+        return {"screen": dump}
+
     @app.post("/restart", summary="重啟 claude 進程")
     async def post_restart():
         await state.pty.restart()
