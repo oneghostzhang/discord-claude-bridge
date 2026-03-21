@@ -44,7 +44,7 @@ class ClaudePtyManager:
 
     def write(self, text: str):
         if self.pty and self.pty.isalive():
-            self.pty.write(text + "\r\n")
+            self.pty.write(text + "\r")  # Ink TUI 在 Windows PTY 下只認 \r
 
     def sendintr(self):
         """送出 Ctrl-C"""
