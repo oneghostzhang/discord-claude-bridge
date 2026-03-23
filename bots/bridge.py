@@ -52,6 +52,7 @@ def _parse_prompt(text: str):
     has_write = any(re.search(r"^(Write|Edit|MultiEdit)\(", l) for l in pending)
     has_read  = any(re.search(r"^Read\(|^Read file", l) for l in pending)
     has_bash  = any(l.startswith("Bash(") for l in pending)
+    has_fetch = any(re.search(r"^(Fetch|WebFetch|WebSearch)\b|fetch content from", l, re.IGNORECASE) for l in pending + content)
     # 只搜尋 Bash( 括號內的指令內容，避免誤判 "Bash" 前綴本身
     has_risky = any(_RISKY_IN_BASH.search(l[5:]) for l in pending if l.startswith("Bash("))
 
@@ -59,6 +60,8 @@ def _parse_prompt(text: str):
         icon, title, color = "✏️", "寫入 / 編輯檔案", discord.Color.red()
     elif has_risky:
         icon, title, color = "⚠️", "執行敏感指令", discord.Color.red()
+    elif has_fetch:
+        icon, title, color = "🌐", "網路請求", discord.Color.blue()
     elif has_bash and has_read:
         icon, title, color = "🔧", "讀取 + 執行指令", discord.Color.orange()
     elif has_bash:

@@ -12,7 +12,8 @@ _logger = get_logger("router")
 
 # ── 確認提示結束標誌（看到這行才確認是真正的授權提示）─────────
 PROMPT_END = re.compile(
-    r"esc to cancel|enter to confirm|enter to select|tab to amend",
+    r"esc to cancel|enter to confirm|enter to select|tab to amend"
+    r"|\(esc\)\s*$",          # Fetch 提示：選項結尾帶 (esc)
     re.IGNORECASE,
 )
 

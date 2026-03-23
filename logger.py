@@ -5,10 +5,10 @@
 
 import logging
 import os
+import time
 from logging.handlers import RotatingFileHandler
 
 LOG_DIR = os.path.join(os.path.dirname(__file__), "logs")
-LOG_FILE = os.path.join(LOG_DIR, "bot.log")
 
 _FMT = "[%(asctime)s][%(name)s] %(message)s"
 _DATE_FMT = "%H:%M:%S"
@@ -32,9 +32,11 @@ def setup_logging(level: int = logging.DEBUG) -> None:
     console.setFormatter(fmt)
     root.addHandler(console)
 
-    # 檔案：DEBUG 以上，5 MB × 5 份，UTF-8
+    # 檔案：每次啟動用時間戳記命名，超過 5 MB 自動 rotate
+    timestamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+    log_file = os.path.join(LOG_DIR, f"bot_{timestamp}.log")
     file_handler = RotatingFileHandler(
-        LOG_FILE,
+        log_file,
         maxBytes=5 * 1024 * 1024,
         backupCount=5,
         encoding="utf-8",
