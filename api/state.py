@@ -17,6 +17,7 @@ class AppState:
 
     status: str = "IDLE"          # IDLE | WAITING
     auto_approve: bool = False    # True = 全部允許模式
+    shutdown_event: asyncio.Event = field(default_factory=asyncio.Event)
     _reply_event: asyncio.Event = field(default_factory=asyncio.Event)
     _reply_value: str = ""
 

@@ -202,6 +202,36 @@ class ClaudeBridgeBot(commands.Bot):
         if not content:
             return
 
+        # 指令：說明
+        if content.strip().lower() == "/help":
+            embed = discord.Embed(title="📋 指令說明", color=discord.Color.blurple())
+            embed.add_field(name="/help", value="顯示所有可用指令", inline=False)
+            embed.add_field(name="/auto off", value="關閉**全部允許**模式，恢復手動授權確認", inline=False)
+            embed.add_field(name="/shutdown", value="正常關閉整個 Claude Code Bridge 系統", inline=False)
+            embed.add_field(
+                name="授權按鈕",
+                value=(
+                    "**[ 1. Yes ]** — 同意本次操作\n"
+                    "**[ 2. Yes, allow... ]** — 同意並允許本 session 同類操作\n"
+                    "**[ ⚡ 全部允許 ]** — 後續所有操作自動批准（可用 `/auto off` 停止）\n"
+                    "**[ ✕ 取消 ]** — 拒絕並送出 Ctrl-C"
+                ),
+                inline=False,
+            )
+            embed.set_footer(text="自動批准：唯讀操作（Read / grep / ls…）與網路請求（Fetch / WebSearch）")
+            await message.channel.send(embed=embed)
+            return
+
+        # 指令：關閉系統
+        if content.strip().lower() == "/shutdown":
+            await message.channel.send("🔴 正在關閉 Claude Code Bridge…")
+            try:
+                async with httpx.AsyncClient() as client:
+                    await client.post(f"{self.api_base}/shutdown", timeout=5.0)
+            except Exception as e:
+                _log.error(f"/shutdown 失敗：{e}")
+            return
+
         # 指令：關閉全部允許模式
         if content.strip().lower() == "/auto off":
             try:

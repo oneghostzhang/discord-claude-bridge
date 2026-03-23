@@ -18,7 +18,9 @@ PROMPT_END = re.compile(
 )
 
 # ── 選項行（數字清單）──────────────────────────────────────────
-OPTION_LINE = re.compile(r"^\s*[>\*]?\s*\d+[\.\)]\s+\S")
+# 必須有 > 標記才能開始收集（避免把 Claude 的回答中的數字清單誤判為授權選項）
+OPTION_LINE_START = re.compile(r"^\s*[>\*]\s*\d+[\.\)]\s+\S")   # > 開頭才觸發
+OPTION_LINE_CONT  = re.compile(r"^\s*[>\*]?\s*\d+[\.\)]\s+\S")  # 已在收集中則寬鬆匹配
 
 # ── 方向鍵序列 ─────────────────────────────────────────────────
 _ARROW_DOWN = "\x1b[B"
@@ -74,8 +76,9 @@ def _is_noise(text: str) -> bool:
 # Claude Code extended thinking 的進度指示（前綴符號 + 單一動詞 + 省略號）
 # 動詞會輪換（Gallivanting / Grooving / Herding / 其他），用結構性正則一次處理
 HEARTBEAT_PATTERNS = [
-    # 結構：任意前綴符號 + 單一大寫動詞 + 省略號，可選 (thinking)
+    # 結構：任意前綴符號 + 單一大寫動詞 + 省略號，可選 (thinking) 或 (Xs · ↓ N tokens · thinking)
     re.compile(r"^.{0,3}\s*[A-Z][a-z]+[…\.]{1,3}\s*(?:\(thinking\))?\s*$"),
+    re.compile(r"^.{0,3}\s*[A-Z][a-z]+[…\.]{1,3}\s*\(\d+s\b"),  # Verb... (30s · ↓ 122 tokens · thinking)
     re.compile(r"\(thought for \d+", re.IGNORECASE),
     re.compile(r"^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s", re.UNICODE),   # braille spinner
 ]
@@ -182,7 +185,11 @@ class OutputRouter:
             _log("[WAITING] 忽略上行（等待授權中）")
             return
 
-        is_option = bool(OPTION_LINE.match(stripped))
+        # 選項行判斷：需有 > 標記才開始收集；已在收集中則寬鬆匹配
+        if self._pending_prompt:
+            is_option = bool(OPTION_LINE_CONT.match(stripped))
+        else:
+            is_option = bool(OPTION_LINE_START.match(stripped))
 
         if is_end:
             self._pending_prompt.append(stripped)

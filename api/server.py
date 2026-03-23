@@ -22,15 +22,19 @@ _RISKY_BASH = re.compile(
 _WRITE_OP = re.compile(r"^(Write|Edit|MultiEdit)\(", re.MULTILINE)
 
 
+_FETCH_OP = re.compile(r"^(Fetch|WebFetch|WebSearch)\b|fetch content from", re.IGNORECASE | re.MULTILINE)
+
+
 def _is_readonly_prompt(text: str) -> bool:
-    """判斷授權提示是否為純讀取 / 唯讀操作，可安全自動批准。"""
+    """判斷授權提示是否為純讀取 / 唯讀 / 網路請求操作，可安全自動批准。"""
     if _WRITE_OP.search(text):
         return False
     if _RISKY_BASH.search(text):
         return False
     has_read = bool(re.search(r"^Read\(|^Read file", text, re.MULTILINE))
     has_safe_bash = bool(_READONLY_BASH.search(text))
-    return has_read or has_safe_bash
+    has_fetch = bool(_FETCH_OP.search(text))
+    return has_read or has_safe_bash or has_fetch
 
 
 def create_app(state: AppState) -> FastAPI:
@@ -119,5 +123,10 @@ def create_app(state: AppState) -> FastAPI:
             status=state.status,
             claude_alive=state.pty.is_alive(),
         )
+
+    @app.post("/shutdown", summary="正常關閉整個系統")
+    async def post_shutdown():
+        state.shutdown_event.set()
+        return {"ok": True}
 
     return app

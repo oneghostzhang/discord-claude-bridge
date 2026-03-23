@@ -28,7 +28,6 @@ TARGET_USER_ID = int(os.environ["TARGET_USER_ID"])
 API_HOST = os.environ.get("API_HOST", "127.0.0.1")
 API_PORT = int(os.environ.get("API_PORT", "8765"))
 
-
 _log = get_logger("main")
 
 
@@ -49,18 +48,46 @@ async def main():
     router = OutputRouter(pty_manager, API_HOST, API_PORT)
     state.get_screen = router._screen_dump
 
+    tasks = [
+        asyncio.create_task(server.serve(),              name="server"),
+        asyncio.create_task(router.run(),                name="router"),
+        asyncio.create_task(code_bot.start(DISCORD_TOKEN),  name="code_bot"),
+        asyncio.create_task(bridge_bot.start(BRIDGE_TOKEN), name="bridge_bot"),
+    ]
+
+    # 等待：shutdown 訊號 或 任意一個任務失敗
+    shutdown_task = asyncio.create_task(state.shutdown_event.wait(), name="shutdown")
     try:
-        async with asyncio.TaskGroup() as tg:
-            tg.create_task(server.serve())
-            tg.create_task(router.run())
-            tg.create_task(code_bot.start(DISCORD_TOKEN))
-            tg.create_task(bridge_bot.start(BRIDGE_TOKEN))
-    except* KeyboardInterrupt:
+        done, _ = await asyncio.wait(
+            tasks + [shutdown_task],
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        # 若是某個核心任務意外結束（非 shutdown），記錄原因
+        for t in done:
+            if t is not shutdown_task and not t.cancelled():
+                exc = t.exception()
+                if exc:
+                    _log.error(f"任務 {t.get_name()} 意外結束：{exc}")
+    except (KeyboardInterrupt, asyncio.CancelledError):
         pass
-    except* Exception as eg:
-        for exc in eg.exceptions:
-            _log.error(f"錯誤：{exc}")
+    finally:
+        _log.info("關閉中，清理資源…")
+        # 1. 通知 Claude PTY 結束
+        pty_manager.sendintr()
+        await asyncio.sleep(0.5)
+        # 2. 停止 uvicorn
+        server.should_exit = True
+        # 3. 關閉 Discord bots
+        await asyncio.gather(code_bot.close(), bridge_bot.close(), return_exceptions=True)
+        # 4. 取消所有剩餘任務
+        for t in tasks + [shutdown_task]:
+            t.cancel()
+        await asyncio.gather(*tasks, shutdown_task, return_exceptions=True)
+        _log.info("已關閉。")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass

@@ -177,6 +177,7 @@ Claude Code 每次操作需要確認時，Bridge Bot 會根據操作類型自動
 | 列出目錄 | `Bash(ls -la)` |
 | 查看檔案 | `Bash(head -c 2000 file.py)` |
 | 尋找檔案 | `Bash(find . -name *.py)` |
+| 網路請求 | `Fetch(url)`、`WebSearch(query)` |
 
 **發送 DM 詢問（需要手動確認）**
 
@@ -224,6 +225,32 @@ Claude Code 每次操作需要確認時，Bridge Bot 會根據操作類型自動
 /auto off
 ```
 
+### Bridge Bot 指令
+
+私訊 ClaudeBridge Bot 可使用以下指令：
+
+| 指令 | 說明 |
+|------|------|
+| `/help` | 顯示所有可用指令與按鈕說明 |
+| `/auto off` | 關閉全部允許模式，恢復手動授權 |
+| `/shutdown` | 正常關閉整個 Claude Code Bridge 系統 |
+
+### 關閉系統
+
+有三種方式可以正常關閉系統：
+
+```
+# 方式 1：私訊 ClaudeBridge Bot
+/shutdown
+
+# 方式 2：控制台 Ctrl-C
+
+# 方式 3：API
+POST http://localhost:8765/shutdown
+```
+
+三種方式都會依序執行：PTY Ctrl-C → uvicorn 停止 → Discord bots 關閉。
+
 ### 完成通知
 
 Claude Code 完成任務後，頻道會顯示：
@@ -255,6 +282,7 @@ http://localhost:8765/docs
 | `GET /screen` | 取得目前 pyte 畫面（診斷卡住用） |
 | `POST /restart` | 重啟 claude 進程 |
 | `POST /auto_approve` | 切換全部允許模式（`{"enabled": true/false}`） |
+| `POST /shutdown` | 正常關閉整個系統 |
 | `POST /output` | PTY → Discord 輸出（內部使用） |
 | `POST /prompt` | PTY → Discord 確認提示（內部使用） |
 | `POST /reply` | Discord → PTY 授權回覆（內部使用） |
